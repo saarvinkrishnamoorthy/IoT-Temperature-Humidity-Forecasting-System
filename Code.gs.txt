@@ -1,0 +1,535 @@
+
+const SHEET_ID = "1CPjHhz-m_0esudqWxmmQTTrPE6LAwrQrCLgdF8rc040";
+
+function doGet() {
+  return ContentService.createTextOutput(
+    "IoT Server is Running"
+  );
+}
+
+function doPost(e) {
+  const lock = LockService.getScriptLock();
+
+  try {
+    const data = JSON.parse(e.postData.contents);
+
+    const secret = PropertiesService
+      .getScriptProperties()
+      .getProperty("DEVICE_TOKEN");
+
+    if (!secret || data.token !== secret) {
+      throw new Error("Unauthorized");
+    }
+
+    const records = data.records || [data];
+
+    const rows = records.map(record => {
+      const t = Number(record.temperature);
+      const h = Number(record.humidity);
+
+      if (
+        record.temperature == null ||
+        record.humidity == null ||
+        !Number.isFinite(t) ||
+        !Number.isFinite(h) ||
+        t < -40 || t > 80 ||
+        h < 0 || h > 100
+      ) {
+        throw new Error("Invalid sensor reading");
+      }
+
+      const timestamp = record.timestamp
+        ? new Date(record.timestamp)
+        : new Date();
+
+      if (isNaN(timestamp.getTime())) {
+        throw new Error("Invalid timestamp");
+      }
+
+      return [timestamp, t, h];
+    });
+
+    lock.waitLock(10000);
+
+    const sheet = SpreadsheetApp
+      .openById(SHEET_ID)
+      .getSheetByName("SensorData");
+
+    sheet.getRange(
+      sheet.getLastRow() + 1,
+      1,
+      rows.length,
+      3
+    ).setValues(rows);
+
+    return jsonResponse({
+      status: "success",
+      saved: rows.length
+    });
+
+  } catch (error) {
+    return jsonResponse({
+      status: "error",
+      message: error.message
+    });
+
+  } finally {
+    if (lock.hasLock()) lock.releaseLock();
+  }
+}
+
+function jsonResponse(data) {
+  return ContentService
+    .createTextOutput(JSON.stringify(data))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function testConnection() {
+  const sheet = SpreadsheetApp
+    .openById(SHEET_ID)
+    .getSheetByName("SensorData");
+
+  sheet.appendRow([new Date(), 30.5, 75]);
+
+  Logger.log("Google Sheets connection successful!");
+}
+
+function getSensorData() {
+
+  const sheet = SpreadsheetApp
+    .openById(SHEET_ID)
+    .getSheetByName("SensorData");
+
+  const rows = sheet.getDataRange()
+    .getValues()
+    .slice(1);
+
+  const validData = rows
+    .filter(row =>
+      row[0] !== "" &&
+      row[1] !== "" &&
+      row[2] !== ""
+    )
+    .map(row => {
+
+      let timestamp = row[0];
+
+      if (!(timestamp instanceof Date)) {
+        timestamp = new Date(timestamp);
+      }
+
+      return [
+        timestamp,
+        Number(row[1]),
+        Number(row[2])
+      ];
+    })
+    .filter(row =>
+      !isNaN(row[0].getTime()) &&
+      Number.isFinite(row[1]) &&
+      Number.isFinite(row[2]) &&
+      row[2] >= 0 &&
+      row[2] <= 100
+    )
+    .sort((a, b) => a[0] - b[0]);
+
+  Logger.log("Total rows found: " + rows.length);
+  Logger.log("Valid sensor readings: " + validData.length);
+
+  return validData;
+}
+
+// Linear Regression Algorithm
+
+function linearRegression(x, y, futureX) {
+
+  const n = x.length;
+
+  const meanX =
+    x.reduce((a, b) => a + b, 0) / n;
+
+  const meanY =
+    y.reduce((a, b) => a + b, 0) / n;
+
+  let numerator = 0;
+  let denominator = 0;
+
+  for (let i = 0; i < n; i++) {
+
+    numerator +=
+      (x[i] - meanX) * (y[i] - meanY);
+
+    denominator +=
+      Math.pow(x[i] - meanX, 2);
+  }
+
+  if (n < 3 || denominator === 0) {
+    throw new Error("Insufficient sensor data");
+  }
+
+  const slope = numerator / denominator;
+
+  const intercept = meanY - slope * meanX;
+
+  const prediction =
+    slope * futureX + intercept;
+
+  let squaredError = 0;
+
+  for (let i = 0; i < n; i++) {
+
+    const fitted =
+      slope * x[i] + intercept;
+
+    squaredError +=
+      Math.pow(y[i] - fitted, 2);
+  }
+
+  const residualSD =
+    Math.sqrt(squaredError / (n - 2));
+
+  // Approximate 95% prediction interval
+
+  const margin = 1.96 * residualSD *
+    Math.sqrt(
+      1 + 1 / n +
+      Math.pow(futureX - meanX, 2) /
+      denominator
+    );
+
+  return {
+    prediction: prediction,
+    lower: prediction - margin,
+    upper: prediction + margin
+  };
+}
+
+
+// Generate Temperature and Humidity Forecast
+
+function generateForecast() {
+
+  const ss = SpreadsheetApp.openById(SHEET_ID);
+
+  const allData = getSensorData();
+
+  if (allData.length < 30) {
+
+    Logger.log(
+      "Not enough data. Current readings: " +
+      allData.length +
+      ". Minimum required: 30."
+    );
+
+    return;
+  }
+
+  const recent = allData.slice(-1440);
+
+  const horizons = [1, 6, 24];
+
+  const windows = [60, 360, 1440];
+
+  const latest =
+    recent[recent.length - 1][0].getTime();
+
+  const output = [];
+
+  horizons.forEach((hours, index) => {
+
+    const data = recent.slice(-windows[index]);
+
+    const start = data[0][0].getTime();
+
+    const x = data.map(row =>
+      (row[0].getTime() - start) / 3600000
+    );
+
+    const temperature = data.map(row => row[1]);
+
+    const humidity = data.map(row => row[2]);
+
+    const futureTime =
+      latest + hours * 3600000;
+
+    const futureX =
+      (futureTime - start) / 3600000;
+
+    const t = linearRegression(
+      x, temperature, futureX
+    );
+
+    const h = linearRegression(
+      x, humidity, futureX
+    );
+
+    const clamp = value =>
+      Math.max(0, Math.min(100, value));
+
+    const round = value =>
+      Number(value.toFixed(2));
+
+    output.push([
+
+      new Date(futureTime),
+
+      hours + " Hour",
+
+      round(t.prediction),
+
+      round(clamp(h.prediction)),
+
+      round(t.lower),
+
+      round(t.upper),
+
+      round(clamp(h.lower)),
+
+      round(clamp(h.upper))
+    ]);
+  });
+
+  const forecast = ss.getSheetByName("Forecast");
+
+  if (forecast.getLastRow() > 1) {
+
+    forecast.getRange(
+      2,
+      1,
+      forecast.getLastRow() - 1,
+      8
+    ).clearContent();
+  }
+
+  forecast.getRange(
+    2, 1, output.length, 8
+  ).setValues(output);
+
+  forecast.getRange("A2:A")
+    .setNumberFormat("dd/MM/yyyy HH:mm:ss");
+
+  forecast.getRange("C2:H4")
+    .setNumberFormat("0.00");
+
+  Logger.log(
+    "Forecast generated successfully!"
+  );
+
+  Logger.log(
+    "Total sensor readings: " + allData.length
+  );
+}
+
+
+
+function generateAIInsights() {
+
+  const apiKey = PropertiesService
+    .getScriptProperties()
+    .getProperty("GEMINI_API_KEY");
+
+  if (!apiKey) {
+    throw new Error("Gemini API key not found!");
+  }
+
+  const ss = SpreadsheetApp.openById(SHEET_ID);
+
+  const sensorData = getSensorData();
+
+  if (sensorData.length < 30) {
+    Logger.log("Not enough sensor data.");
+    return;
+  }
+
+  // Use latest 60 sensor readings
+  const recentData = sensorData.slice(-60);
+
+  const temperatures = recentData.map(row => row[1]);
+  const humidities = recentData.map(row => row[2]);
+
+  const average = values =>
+    values.reduce((a, b) => a + b, 0) / values.length;
+
+  const latest = recentData[recentData.length - 1];
+
+  const summary = {
+
+    totalReadings: sensorData.length,
+    analysedReadings: recentData.length,
+
+    startTime: recentData[0][0],
+    endTime: latest[0],
+
+    currentTemperature: latest[1],
+    currentHumidity: latest[2],
+
+    averageTemperature:
+      average(temperatures).toFixed(2),
+
+    minimumTemperature:
+      Math.min(...temperatures),
+
+    maximumTemperature:
+      Math.max(...temperatures),
+
+    averageHumidity:
+      average(humidities).toFixed(2),
+
+    minimumHumidity:
+      Math.min(...humidities),
+
+    maximumHumidity:
+      Math.max(...humidities)
+  };
+
+  // Read forecasting results
+  const forecastData = ss
+    .getSheetByName("Forecast")
+    .getDataRange()
+    .getValues()
+    .slice(1)
+    .filter(row => row[0] !== "");
+
+  if (forecastData.length === 0) {
+    Logger.log("No forecast data available.");
+    return;
+  }
+
+  const forecasts = forecastData.map(row => ({
+
+    timestamp: row[0],
+    horizon: row[1],
+
+    predictedTemperature: row[2],
+    predictedHumidity: row[3],
+
+    temperatureLower: row[4],
+    temperatureUpper: row[5],
+
+    humidityLower: row[6],
+    humidityUpper: row[7]
+
+  }));
+
+  // Instructions for Gemini AI
+  const prompt = `
+You are an environmental data analyst for
+an IoT temperature and humidity monitoring system.
+
+Analyse the following sensor data and forecasts.
+
+SENSOR SUMMARY:
+${JSON.stringify(summary)}
+
+RECENT SENSOR READINGS:
+${JSON.stringify(recentData)}
+
+FORECAST DATA:
+${JSON.stringify(forecasts)}
+
+Generate a professional environmental report
+using the following sections:
+
+1. Current Environmental Conditions
+2. Temperature Trend Analysis
+3. Humidity Trend Analysis
+4. 1-Hour Forecast Analysis
+5. 6-Hour Forecast Analysis
+6. 24-Hour Forecast Analysis
+7. Potential Abnormal Conditions
+8. Recommendations
+9. Overall Conclusion
+
+Use Celsius for temperature and percentage
+for relative humidity.
+
+Explain forecasting uncertainty.
+Do not invent missing data.
+Do not claim that predictions are guaranteed.
+Mention limitations of short historical datasets.
+
+Use clear English and concise paragraphs.
+Keep the report below 500 words.
+`;
+
+  const url =
+    "https://generativelanguage.googleapis.com" +
+    "/v1beta/models/gemini-flash-latest:generateContent";
+
+  const payload = {
+
+    contents: [{
+      parts: [{
+        text: prompt
+      }]
+    }],
+
+    generationConfig: {
+      temperature: 0.3,
+      maxOutputTokens: 4096
+    }
+  };
+
+  const options = {
+
+    method: "post",
+
+    contentType: "application/json",
+
+    headers: {
+      "x-goog-api-key": apiKey
+    },
+
+    payload: JSON.stringify(payload),
+
+    muteHttpExceptions: true
+  };
+
+  const response = UrlFetchApp.fetch(url, options);
+
+  const status = response.getResponseCode();
+
+  Logger.log("Gemini HTTP Status: " + status);
+
+  if (status !== 200) {
+    throw new Error(
+      "Gemini API Error: " +
+      response.getContentText()
+    );
+  }
+
+  const result = JSON.parse(
+    response.getContentText()
+  );
+
+  const parts =
+    result.candidates?.[0]?.content?.parts || [];
+
+  const analysis = parts
+    .filter(part => part.text && !part.thought)
+    .map(part => part.text)
+    .join("\n");
+
+  if (!analysis.trim()) {
+    throw new Error("No AI analysis received.");
+  }
+
+  // Save report into Google Sheets
+  const sheet = ss.getSheetByName("AI_Insights");
+
+  sheet.appendRow([
+    new Date(),
+    "Environmental Analysis",
+    analysis
+  ]);
+
+  sheet.getRange("A2:A")
+    .setNumberFormat("dd/MM/yyyy HH:mm:ss");
+
+  sheet.getRange(
+    sheet.getLastRow(), 3
+  ).setWrap(true);
+
+  Logger.log("Gemini AI analysis successful!");
+  Logger.log("Report saved to AI_Insights.");
+}
